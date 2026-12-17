@@ -1,6 +1,15 @@
-import { useEffect, useRef, useState } from "react";
-import { Canvas, useFrame, useThree } from "@react-three/fiber";
-import * as THREE from "three";
+import {
+  Component,
+  memo,
+  useEffect,
+  useRef,
+  useState,
+  useSyncExternalStore,
+  type ReactNode,
+} from "react";
+import { useFrame, useThree } from "@react-three/fiber";
+import { Canvas, Effects } from "@threegpu/fiber";
+import * as THREE from "three/webgpu";
 import type {
   ControlInput,
   GraphicsQuality,
@@ -422,38 +431,170 @@ function applyFixedCamera(
   }
 }
 
-/**
- * Standard WebGL React Three Fiber Canvas hosting "Snowflake and the Prisoners" 3D gameplay.
- */
-export function GameScene({
-  simStateRef,
-  inputRef,
-  graphicsQuality,
-  paused,
-  levelVersion,
-  onHudSync,
-}: GameSceneProps) {
-  const highQ = graphicsQuality === "high";
+const CANVAS_CAMERA = {
+  fov: 46,
+  near: 0.3,
+  far: 480,
+  position: [0, 14.5, 29.5] as [number, number, number],
+};
+const CANVAS_DPR: [number, number] = [1, 1.85];
+const CANVAS_STYLE = { width: "100%", height: "100%", display: "block" } as const;
+const HIGH_BLOOM = { strength: 0.22, radius: 0.4, threshold: 1.25 } as const;
 
+class WebGPUErrorBoundary extends Component<
+  { children: ReactNode },
+  { error: Error | null }
+> {
+  state: { error: Error | null } = { error: null };
+  static getDerivedStateFromError(error: Error) {
+    return { error };
+  }
+  render() {
+    if (this.state.error) {
+      return (
+        <div
+          style={{
+            width: "100%",
+            height: "100%",
+            display: "flex",
+            flexDirection: "column",
+            alignItems: "center",
+            justifyContent: "center",
+            background: "#0f172a",
+            color: "#f8fafc",
+            padding: 24,
+            textAlign: "center",
+          }}
+        >
+          <h2>WebGPU Renderer Unavailable</h2>
+          <p>{this.state.error.message}</p>
+          <p>
+            Snowflake and the Prisoners uses <strong>@threegpu/fiber</strong> WebGPU rendering.
+            Please open in Chrome, Edge, or Safari with WebGPU enabled.
+          </p>
+        </div>
+      );
+    }
+    return this.props.children;
+  }
+}
+
+function AdaptiveResolution({ graphicsQuality }: { graphicsQuality: GraphicsQuality }) {
+  const gl = useThree((s) => s.gl);
+  const camera = useThree((s) => s.camera);
+  const size = useThree((s) => s.size);
+  const setDpr = useThree((s) => s.setDpr);
+
+  useEffect(() => {
+    const deviceMax =
+      typeof window !== "undefined" ? Math.max(1, window.devicePixelRatio || 1) : 1;
+    setDpr(graphicsQuality === "high" ? Math.min(1.85, deviceMax) : 1);
+  }, [graphicsQuality, setDpr]);
+
+  useEffect(() => {
+    const syncSize = () => {
+      const parent = gl.domElement?.parentElement;
+      const rect = parent?.getBoundingClientRect();
+      const w = Math.round(
+        rect && rect.width > 320
+          ? rect.width
+          : size.width > 320
+            ? size.width
+            : window.innerWidth,
+      );
+      const h = Math.round(
+        rect && rect.height > 200
+          ? rect.height
+          : size.height > 200
+            ? size.height
+            : window.innerHeight,
+      );
+      if (w > 0 && h > 0) {
+        gl.setSize(w, h);
+        if ("aspect" in camera && typeof camera.aspect === "number") {
+          camera.aspect = w / h;
+          camera.updateProjectionMatrix();
+        }
+      }
+    };
+    syncSize();
+    const raf = window.requestAnimationFrame(syncSize);
+    return () => window.cancelAnimationFrame(raf);
+  }, [gl, camera, size.width, size.height]);
+
+  return null;
+}
+
+let latestSceneProps: GameSceneProps | null = null;
+const scenePropListeners = new Set<() => void>();
+function notifySceneProps() {
+  for (const fn of scenePropListeners) fn();
+}
+function subscribeSceneProps(fn: () => void) {
+  scenePropListeners.add(fn);
+  return () => {
+    scenePropListeners.delete(fn);
+  };
+}
+function getScenePropsSnapshot(): GameSceneProps {
+  return latestSceneProps!;
+}
+
+function SceneBridge() {
+  const props = useSyncExternalStore(subscribeSceneProps, getScenePropsSnapshot);
+  return (
+    <>
+      <AdaptiveResolution graphicsQuality={props.graphicsQuality} />
+      <SceneController
+        simStateRef={props.simStateRef}
+        inputRef={props.inputRef}
+        graphicsQuality={props.graphicsQuality}
+        paused={props.paused}
+        levelVersion={props.levelVersion}
+        onHudSync={props.onHudSync}
+      />
+      {props.graphicsQuality === "high" && <Effects bloom={HIGH_BLOOM} />}
+    </>
+  );
+}
+
+const StaticWebGPUCanvas = memo(function StaticWebGPUCanvas() {
   return (
     <Canvas
-      shadows={highQ}
-      dpr={highQ ? [1, 2] : [1, 1]}
-      camera={{ fov: 46, near: 0.3, far: 480, position: [0, 14.5, 29.5] }}
-      gl={{
-        antialias: highQ,
-        powerPreference: "high-performance",
+      camera={CANVAS_CAMERA}
+      dpr={CANVAS_DPR}
+      style={CANVAS_STYLE}
+      onCreated={(state: {
+        gl: { setSize: (w: number, h: number) => void };
+        camera: { aspect?: number; updateProjectionMatrix?: () => void };
+        size: { width: number; height: number };
+      }) => {
+        const w = state.size.width > 320 ? state.size.width : window.innerWidth;
+        const h = state.size.height > 200 ? state.size.height : window.innerHeight;
+        state.gl.setSize(w, h);
+        if (typeof state.camera.aspect === "number") {
+          state.camera.aspect = w / h;
+          state.camera.updateProjectionMatrix?.();
+        }
       }}
-      style={{ width: "100%", height: "100%", display: "block" }}
     >
-      <SceneController
-        simStateRef={simStateRef}
-        inputRef={inputRef}
-        graphicsQuality={graphicsQuality}
-        paused={paused}
-        levelVersion={levelVersion}
-        onHudSync={onHudSync}
-      />
+      <SceneBridge />
     </Canvas>
+  );
+});
+
+/**
+ * WebGPU @threegpu/fiber Canvas hosting "Snowflake and the Prisoners" 3D gameplay.
+ */
+export function GameScene(props: GameSceneProps) {
+  latestSceneProps = props;
+  useEffect(() => {
+    notifySceneProps();
+  });
+
+  return (
+    <WebGPUErrorBoundary>
+      <StaticWebGPUCanvas />
+    </WebGPUErrorBoundary>
   );
 }
